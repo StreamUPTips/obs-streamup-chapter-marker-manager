@@ -23,6 +23,8 @@
 #include <QMessageBox>
 #include <QStyle>
 #include <QTextStream>
+#include <QUrl>
+#include <QUuid>
 #include <QVBoxLayout>
 
 // WARNING: QT_TO_UTF8 returns a pointer to a temporary QByteArray.
@@ -54,6 +56,37 @@ static QString appendChapterSource(const QString &chapterName, const QString &ch
 		return chapterName + " (" + chapterSource + ")";
 	}
 	return chapterName;
+}
+
+static int fcpxmlGcd(int a, int b)
+{
+	while (b) {
+		int t = b;
+		b = a % b;
+		a = t;
+	}
+	return a;
+}
+
+static QString fcpxmlFrameDuration(int fps_num, int fps_den)
+{
+	int g = fcpxmlGcd(fps_den, fps_num);
+	return QString("%1/%2s").arg(fps_den / g).arg(fps_num / g);
+}
+
+static QString fcpxmlPosterOffset(int fps_num, int fps_den)
+{
+	int g = fcpxmlGcd(fps_den, 2 * fps_num);
+	return QString("%1/%2s").arg(fps_den / g).arg(2 * fps_num / g);
+}
+
+static QString fcpxmlChapterStart(const QString &timestamp)
+{
+	QTime t = QTime::fromString(timestamp, "HH:mm:ss");
+	if (!t.isValid())
+		return "0s";
+	int total = t.hour() * 3600 + t.minute() * 60 + t.second();
+	return QString("%1s").arg(total);
 }
 
 // Helper to escape XML special characters in strings written to FCPXML/Premiere XML
@@ -1132,42 +1165,10 @@ void ChapterMarkerDock::createExportFiles()
 
 	if (exportChaptersToFCPXMLEnabled) {
 		const QString fcpXmlFilePath = directoryPath + "/" + baseName + Constants::FCPXML_FILE_SUFFIX;
-		QFile fcpXmlFile(fcpXmlFilePath);
-		if (fcpXmlFile.open(QIODevice::WriteOnly | QIODevice::Text)) {
-			QTextStream out(&fcpXmlFile);
-			int fps = getFrameRate();
-
-			// Build file:// URL for FCP7 compatibility
-			QString fileUrl = "file://localhost/" + QDir::fromNativeSeparators(outputPath);
-
-			out << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
-			out << "<!DOCTYPE xmeml>\n";
-			out << "<xmeml version=\"5\">\n";
-			out << "  <clip>\n";
-			out << "    <name>" << escapeXml(baseName) << "</name>\n";
-			out << "    <rate>\n";
-			out << "      <timebase>" << fps << "</timebase>\n";
-			out << "    </rate>\n";
-			out << "    <media>\n";
-			out << "      <video>\n";
-			out << "        <track>\n";
-			out << "          <clipitem>\n";
-			out << "            <name>" << escapeXml(baseName) << "</name>\n";
-			out << "            <file id=\"file1\">\n";
-			out << "              <name>" << escapeXml(baseName) << "</name>\n";
-			out << "              <pathurl>" << escapeXml(fileUrl) << "</pathurl>\n";
-			out << "              <media>\n";
-			out << "                <video/>\n";
-			out << "              </media>\n";
-			out << "            </file>\n";
-			// Markers will be appended here before closing tags
-			fcpXmlFile.close();
-			blog(LOG_INFO, "[StreamUP Record Chapter Manager] Created FCP XML chapter file: %s", QT_TO_UTF8(fcpXmlFilePath));
-			setExportFCPXMLFilePath(fcpXmlFilePath);
-		} else {
-			blog(LOG_ERROR, "[StreamUP Record Chapter Manager] Failed to create FCP XML chapter file: %s",
-			     QT_TO_UTF8(fcpXmlFilePath));
-		}
+		setExportFCPXMLFilePath(fcpXmlFilePath);
+		videoOutputPath = outputPath;
+		pendingFCPXMLMarkers.clear();
+		blog(LOG_INFO, "[StreamUP Record Chapter Manager] FCPXML path staged: %s", QT_TO_UTF8(fcpXmlFilePath));
 	}
 
 	if (exportChaptersToPremiereXMLEnabled) {
@@ -1301,29 +1302,7 @@ void ChapterMarkerDock::writeChapterToFCPXMLFile(const QString &chapterName, con
 		return;
 	}
 
-	// Convert timestamp HH:MM:SS to frame number
-	QTime time = QTime::fromString(timestamp, "HH:mm:ss");
-	int totalSeconds = time.hour() * 3600 + time.minute() * 60 + time.second();
-	int fps = getFrameRate();
-	int frameNumber = totalSeconds * fps;
-
-	QFile file(exportFCPXMLFilePath);
-	if (!file.open(QIODevice::Append | QIODevice::Text)) {
-		blog(LOG_ERROR, "[StreamUP Record Chapter Manager] Failed to open FCP XML file: %s", QT_TO_UTF8(exportFCPXMLFilePath));
-		return;
-	}
-
-	QString fullChapterName = appendChapterSource(chapterName, chapterSource, addChapterSourceEnabled);
-
-	QTextStream out(&file);
-	out << "            <marker>\n";
-	out << "              <comment>" << escapeXml(fullChapterName) << "</comment>\n";
-	out << "              <name>" << escapeXml(chapterName) << "</name>\n";
-	out << "              <in>" << frameNumber << "</in>\n";
-	out << "              <out>-1</out>\n";
-	out << "            </marker>\n";
-	file.close();
-
+	pendingFCPXMLMarkers.append({chapterName, timestamp, chapterSource});
 	fcpMarkerID++;
 }
 
@@ -1369,22 +1348,80 @@ void ChapterMarkerDock::closeFCPXMLFile()
 		return;
 	}
 
+	obs_video_info ovi;
+	int fps_num = 30000, fps_den = 1001;
+	int width = 1920, height = 1080;
+	if (obs_get_video_info(&ovi) && ovi.fps_den > 0) {
+		fps_num = static_cast<int>(ovi.fps_num);
+		fps_den = static_cast<int>(ovi.fps_den);
+		width = static_cast<int>(ovi.output_width);
+		height = static_cast<int>(ovi.output_height);
+	}
+
+	QString frameDur = fcpxmlFrameDuration(fps_num, fps_den);
+	QString posterOff = fcpxmlPosterOffset(fps_num, fps_den);
+
+	// Compute total duration: last marker time + 5 min buffer, minimum 300s
+	int durationSecs = 300;
+	for (const auto &m : pendingFCPXMLMarkers) {
+		QTime t = QTime::fromString(m.timestamp, "HH:mm:ss");
+		if (t.isValid()) {
+			int secs = t.hour() * 3600 + t.minute() * 60 + t.second();
+			if (secs > durationSecs)
+				durationSecs = secs;
+		}
+	}
+	durationSecs += 300;
+	QString totalDur = QString("%1s").arg(durationSecs);
+
+	QFileInfo fi(videoOutputPath.isEmpty() ? exportFCPXMLFilePath : videoOutputPath);
+	QString baseName = fi.completeBaseName();
+	QString fileUrl = QUrl::fromLocalFile(videoOutputPath.isEmpty() ? exportFCPXMLFilePath : videoOutputPath).toString();
+	QString uid = QUuid::createUuid().toString(QUuid::WithoutBraces);
+
 	QFile file(exportFCPXMLFilePath);
-	if (!file.open(QIODevice::Append | QIODevice::Text)) {
-		blog(LOG_ERROR, "[StreamUP Record Chapter Manager] Failed to close FCP XML file: %s", QT_TO_UTF8(exportFCPXMLFilePath));
+	if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+		blog(LOG_ERROR, "[StreamUP Record Chapter Manager] Failed to write FCPXML file: %s", QT_TO_UTF8(exportFCPXMLFilePath));
 		return;
 	}
 
 	QTextStream out(&file);
-	out << "          </clipitem>\n";
-	out << "        </track>\n";
-	out << "      </video>\n";
-	out << "    </media>\n";
-	out << "  </clip>\n";
-	out << "</xmeml>\n";
+	out << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+	out << "<!DOCTYPE fcpxml>\n";
+	out << "<fcpxml version=\"1.9\">\n";
+	out << "  <resources>\n";
+	out << "    <format id=\"r1\" frameDuration=\"" << frameDur << "\" width=\"" << width << "\" height=\"" << height << "\"/>\n";
+	out << "    <asset id=\"r2\" name=\"" << escapeXml(baseName) << "\" uid=\"" << uid
+	    << "\" start=\"0s\" duration=\"" << totalDur << "\" hasVideo=\"1\" videoSources=\"1\" hasAudio=\"1\" audioSources=\"1\" audioChannels=\"2\">\n";
+	out << "      <media-rep kind=\"original-media\" src=\"" << escapeXml(fileUrl) << "\"/>\n";
+	out << "    </asset>\n";
+	out << "  </resources>\n";
+	out << "  <library>\n";
+	out << "    <event name=\"" << escapeXml(baseName) << "\">\n";
+	out << "      <project name=\"" << escapeXml(baseName) << "\">\n";
+	out << "        <sequence duration=\"" << totalDur << "\" format=\"r1\" tcStart=\"0s\" tcFormat=\"NDF\" audioLayout=\"stereo\" audioRate=\"48k\">\n";
+	out << "          <spine>\n";
+	out << "            <asset-clip ref=\"r2\" offset=\"0s\" name=\"" << escapeXml(baseName) << "\" duration=\"" << totalDur
+	    << "\" format=\"r1\" tcFormat=\"NDF\">\n";
+
+	for (const auto &m : pendingFCPXMLMarkers) {
+		QString fullName = appendChapterSource(m.name, m.source, addChapterSourceEnabled);
+		QString start = fcpxmlChapterStart(m.timestamp);
+		out << "              <chapter-marker start=\"" << start << "\" duration=\"" << frameDur
+		    << "\" value=\"" << escapeXml(fullName) << "\" posterOffset=\"" << posterOff << "\"/>\n";
+	}
+
+	out << "            </asset-clip>\n";
+	out << "          </spine>\n";
+	out << "        </sequence>\n";
+	out << "      </project>\n";
+	out << "    </event>\n";
+	out << "  </library>\n";
+	out << "</fcpxml>\n";
 	file.close();
 
-	blog(LOG_INFO, "[StreamUP Record Chapter Manager] Closed FCP XML file: %s", QT_TO_UTF8(exportFCPXMLFilePath));
+	pendingFCPXMLMarkers.clear();
+	blog(LOG_INFO, "[StreamUP Record Chapter Manager] Written FCPXML 1.9 file: %s", QT_TO_UTF8(exportFCPXMLFilePath));
 }
 
 void ChapterMarkerDock::closePremiereXMLFile()

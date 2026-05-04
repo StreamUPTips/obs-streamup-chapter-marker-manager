@@ -168,6 +168,14 @@ private:
 	QListWidget *ignoredScenesListWidget;
 	QGroupBox *ignoredScenesGroup;
 
+	struct FCPXMLMarkerEntry {
+		QString name;
+		QString timestamp;
+		QString source;
+	};
+	QList<FCPXMLMarkerEntry> pendingFCPXMLMarkers;
+	QString videoOutputPath;
+
 	QStringList chapters;
 	QStringList timestamps;
 
