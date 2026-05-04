@@ -1392,7 +1392,7 @@ void ChapterMarkerDock::closeFCPXMLFile()
 	out << "  <resources>\n";
 	out << "    <format id=\"r1\" frameDuration=\"" << frameDur << "\" width=\"" << width << "\" height=\"" << height << "\"/>\n";
 	out << "    <asset id=\"r2\" name=\"" << escapeXml(baseName) << "\" uid=\"" << uid
-	    << "\" start=\"0s\" duration=\"" << totalDur << "\" hasVideo=\"1\" videoSources=\"1\" hasAudio=\"1\" audioSources=\"1\" audioChannels=\"2\">\n";
+	    << "\" start=\"0s\" duration=\"" << totalDur << "\" format=\"r1\" hasVideo=\"1\" videoSources=\"1\" hasAudio=\"1\" audioSources=\"1\" audioChannels=\"2\">\n";
 	out << "      <media-rep kind=\"original-media\" src=\"" << escapeXml(fileUrl) << "\"/>\n";
 	out << "    </asset>\n";
 	out << "  </resources>\n";
