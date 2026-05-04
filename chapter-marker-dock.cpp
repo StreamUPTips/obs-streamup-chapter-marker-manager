@@ -80,6 +80,22 @@ static QString fcpxmlPosterOffset(int fps_num, int fps_den)
 	return QString("%1/%2s").arg(fps_den / g).arg(2 * fps_num / g);
 }
 
+static QString fcpxmlFormatName(int fps_num, int fps_den, int height)
+{
+	double fps = static_cast<double>(fps_num) / fps_den;
+	QString fpsStr;
+	if (fabs(fps - 23.976) < 0.01)     fpsStr = "2398";
+	else if (fabs(fps - 24.0) < 0.01)  fpsStr = "24";
+	else if (fabs(fps - 25.0) < 0.01)  fpsStr = "25";
+	else if (fabs(fps - 29.97) < 0.01) fpsStr = "2997";
+	else if (fabs(fps - 30.0) < 0.01)  fpsStr = "30";
+	else if (fabs(fps - 50.0) < 0.01)  fpsStr = "50";
+	else if (fabs(fps - 59.94) < 0.01) fpsStr = "5994";
+	else if (fabs(fps - 60.0) < 0.01)  fpsStr = "60";
+	else                                fpsStr = QString::number(static_cast<int>(round(fps)));
+	return QString("FFVideoFormat%1p%2").arg(height).arg(fpsStr);
+}
+
 static QString fcpxmlChapterStart(const QString &timestamp)
 {
 	QTime t = QTime::fromString(timestamp, "HH:mm:ss");
@@ -1360,9 +1376,11 @@ void ChapterMarkerDock::closeFCPXMLFile()
 
 	QString frameDur = fcpxmlFrameDuration(fps_num, fps_den);
 	QString posterOff = fcpxmlPosterOffset(fps_num, fps_den);
+	QString formatName = fcpxmlFormatName(fps_num, fps_den, height);
 
-	// Compute total duration: last marker time + 5 min buffer, minimum 300s
-	int durationSecs = 300;
+	// Use last marker timestamp as duration — the "End" marker is always last and
+	// corresponds to recording stop time, so declared duration <= actual file duration.
+	int durationSecs = 1;
 	for (const auto &m : pendingFCPXMLMarkers) {
 		QTime t = QTime::fromString(m.timestamp, "HH:mm:ss");
 		if (t.isValid()) {
@@ -1371,13 +1389,28 @@ void ChapterMarkerDock::closeFCPXMLFile()
 				durationSecs = secs;
 		}
 	}
-	durationSecs += 300;
 	QString totalDur = QString("%1s").arg(durationSecs);
 
 	QFileInfo fi(videoOutputPath.isEmpty() ? exportFCPXMLFilePath : videoOutputPath);
 	QString baseName = fi.completeBaseName();
-	QString fileUrl = QUrl::fromLocalFile(videoOutputPath.isEmpty() ? exportFCPXMLFilePath : videoOutputPath).toString();
+
+	// FCP X supports these containers natively; MKV causes a hard import error.
+	// For MKV recordings we reference the expected .mp4 remux path so FCP X creates
+	// an offline clip that can be relinked after OBS auto-remux or manual conversion.
+	// Other unsupported formats (FLV, TS...) fall back to <gap>.
+	static const QStringList fcpxSupportedExts = {"mp4", "mov", "m4v", "mxf", "mts", "m2ts"};
+	QString videoExt = fi.suffix().toLower();
+	bool isMkv = (videoExt == "mkv");
+	bool useMediaRef = !videoOutputPath.isEmpty() &&
+			   (fcpxSupportedExts.contains(videoExt) || isMkv);
+
+	// For MKV: point to the same-name .mp4 file OBS remux produces
+	QString videoRefPath = isMkv
+				       ? (fi.absolutePath() + "/" + baseName + ".mp4")
+				       : videoOutputPath;
+
 	QString uid = QUuid::createUuid().toString(QUuid::WithoutBraces);
+	QString fileUrl = useMediaRef ? QUrl::fromLocalFile(videoRefPath).toString() : QString();
 
 	QFile file(exportFCPXMLFilePath);
 	if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
@@ -1390,19 +1423,26 @@ void ChapterMarkerDock::closeFCPXMLFile()
 	out << "<!DOCTYPE fcpxml>\n";
 	out << "<fcpxml version=\"1.9\">\n";
 	out << "  <resources>\n";
-	out << "    <format id=\"r1\" frameDuration=\"" << frameDur << "\" width=\"" << width << "\" height=\"" << height << "\"/>\n";
-	out << "    <asset id=\"r2\" name=\"" << escapeXml(baseName) << "\" uid=\"" << uid
-	    << "\" start=\"0s\" duration=\"" << totalDur << "\" format=\"r1\" hasVideo=\"1\" videoSources=\"1\" hasAudio=\"1\" audioSources=\"1\" audioChannels=\"2\">\n";
-	out << "      <media-rep kind=\"original-media\" src=\"" << escapeXml(fileUrl) << "\"/>\n";
-	out << "    </asset>\n";
+	out << "    <format id=\"r1\" name=\"" << formatName << "\" frameDuration=\"" << frameDur << "\" width=\"" << width << "\" height=\"" << height << "\"/>\n";
+	if (useMediaRef) {
+		out << "    <asset id=\"r2\" name=\"" << escapeXml(baseName) << "\" uid=\"" << uid
+		    << "\" start=\"0s\" duration=\"" << totalDur << "\" format=\"r1\""
+		    << " hasVideo=\"1\" videoSources=\"1\" hasAudio=\"1\" audioSources=\"1\" audioChannels=\"2\">\n";
+		out << "      <media-rep kind=\"original-media\" src=\"" << escapeXml(fileUrl) << "\"/>\n";
+		out << "    </asset>\n";
+	}
 	out << "  </resources>\n";
 	out << "  <library>\n";
 	out << "    <event name=\"" << escapeXml(baseName) << "\">\n";
 	out << "      <project name=\"" << escapeXml(baseName) << "\">\n";
 	out << "        <sequence duration=\"" << totalDur << "\" format=\"r1\" tcStart=\"0s\" tcFormat=\"NDF\" audioLayout=\"stereo\" audioRate=\"48k\">\n";
 	out << "          <spine>\n";
-	out << "            <asset-clip ref=\"r2\" offset=\"0s\" name=\"" << escapeXml(baseName) << "\" duration=\"" << totalDur
-	    << "\" format=\"r1\" tcFormat=\"NDF\">\n";
+	if (useMediaRef) {
+		out << "            <asset-clip ref=\"r2\" offset=\"0s\" name=\"" << escapeXml(baseName)
+		    << "\" duration=\"" << totalDur << "\" format=\"r1\" tcFormat=\"NDF\">\n";
+	} else {
+		out << "            <gap name=\"" << escapeXml(baseName) << "\" offset=\"0s\" duration=\"" << totalDur << "\" start=\"0s\">\n";
+	}
 
 	for (const auto &m : pendingFCPXMLMarkers) {
 		QString fullName = appendChapterSource(m.name, m.source, addChapterSourceEnabled);
@@ -1411,7 +1451,11 @@ void ChapterMarkerDock::closeFCPXMLFile()
 		    << "\" value=\"" << escapeXml(fullName) << "\" posterOffset=\"" << posterOff << "\"/>\n";
 	}
 
-	out << "            </asset-clip>\n";
+	if (useMediaRef) {
+		out << "            </asset-clip>\n";
+	} else {
+		out << "            </gap>\n";
+	}
 	out << "          </spine>\n";
 	out << "        </sequence>\n";
 	out << "      </project>\n";
