@@ -17,6 +17,7 @@
 #include <QMainWindow>
 #include <QMutex>
 #include <QTextStream>
+#include <streamup/ui/theme.hpp>
 
 #define QT_UTF8(str) QString::fromUtf8(str)
 // WARNING: QT_TO_UTF8 returns a pointer to a temporary QByteArray.
@@ -426,6 +427,10 @@ static void RegisterWebsocketRequests()
 
 bool obs_module_load()
 {
+	// Every StreamUP window takes its colours from the active StreamUP theme
+	// variant (The Andi's gold under any other theme), and follows theme changes.
+	StreamUP::Kit::Theme::Follow();
+
 	blog(LOG_INFO, "[StreamUP Record Chapter Manager] loaded version %s", PROJECT_VERSION);
 
 	RegisterHotkeys();
