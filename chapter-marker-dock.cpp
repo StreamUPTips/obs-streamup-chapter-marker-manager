@@ -1107,45 +1107,13 @@ void ChapterMarkerDock::createExportFiles()
 
 	if (exportChaptersToPremiereXMLEnabled) {
 		const QString premiereXmlFilePath = directoryPath + "/" + baseName + Constants::PREMIEREXML_FILE_SUFFIX;
-		QFile premiereXmlFile(premiereXmlFilePath);
-		if (premiereXmlFile.open(QIODevice::WriteOnly | QIODevice::Text)) {
-			QTextStream out(&premiereXmlFile);
-			int fps = getFrameRate();
-			bool isNtsc = isNTSCDropFrame();
-
-			out << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
-			out << "<!DOCTYPE xmeml>\n";
-			out << "<xmeml version=\"4\">\n";
-			out << "\t<sequence id=\"sequence-1\">\n";
-			out << "\t\t<name>" << escapeXml(baseName) << "</name>\n";
-			out << "\t\t<rate>\n";
-			out << "\t\t\t<timebase>" << fps << "</timebase>\n";
-			out << "\t\t\t<ntsc>" << (isNtsc ? "TRUE" : "FALSE") << "</ntsc>\n";
-			out << "\t\t</rate>\n";
-			out << "\t\t<media>\n";
-			out << "\t\t\t<video>\n";
-			out << "\t\t\t\t<track>\n";
-			out << "\t\t\t\t\t<enabled>TRUE</enabled>\n";
-			out << "\t\t\t\t\t<locked>FALSE</locked>\n";
-			out << "\t\t\t\t</track>\n";
-			out << "\t\t\t</video>\n";
-			out << "\t\t</media>\n";
-			out << "\t\t<timecode>\n";
-			out << "\t\t\t<rate>\n";
-			out << "\t\t\t\t<timebase>" << fps << "</timebase>\n";
-			out << "\t\t\t\t<ntsc>" << (isNtsc ? "TRUE" : "FALSE") << "</ntsc>\n";
-			out << "\t\t\t</rate>\n";
-			out << "\t\t\t<string>00;00;00;00</string>\n";
-			out << "\t\t\t<frame>0</frame>\n";
-			out << "\t\t\t<displayformat>DF</displayformat>\n";
-			out << "\t\t</timecode>\n";
-			premiereXmlFile.close();
-			blog(LOG_INFO, "[StreamUP Record Chapter Manager] Created Premiere XML chapter file: %s", QT_TO_UTF8(premiereXmlFilePath));
-			setExportPremiereXMLFilePath(premiereXmlFilePath);
-		} else {
-			blog(LOG_ERROR, "[StreamUP Record Chapter Manager] Failed to create Premiere XML chapter file: %s",
-			     QT_TO_UTF8(premiereXmlFilePath));
-		}
+		// Premiere drops markers on a sequence with no duration, and the duration
+		// is only known when recording stops. So, like FCPXML, buffer the markers
+		// and write the whole document in closePremiereXMLFile().
+		premiereChapters.clear();
+		setExportPremiereXMLFilePath(premiereXmlFilePath);
+		blog(LOG_INFO, "[StreamUP Record Chapter Manager] Premiere XML chapter file path set: %s",
+		     QT_TO_UTF8(premiereXmlFilePath));
 	}
 
 	if (exportChaptersToEDLEnabled) {
@@ -1268,28 +1236,19 @@ void ChapterMarkerDock::writeChapterToPremiereXMLFile(const QString &chapterName
 		return;
 	}
 
-	// Convert timestamp HH:MM:SS to frame number
+	// Frame number from the actual rational fps (as FCPXML does), so 29.97 does
+	// not drift the way the rounded 30 did.
 	QTime time = QTime::fromString(timestamp, "HH:mm:ss");
 	int totalSeconds = time.hour() * 3600 + time.minute() * 60 + time.second();
-	int fps = getFrameRate();
-	int frameNumber = totalSeconds * fps;
-
-	QFile file(exportPremiereXMLFilePath);
-	if (!file.open(QIODevice::Append | QIODevice::Text)) {
-		blog(LOG_ERROR, "[StreamUP Record Chapter Manager] Failed to open Premiere XML file: %s", QT_TO_UTF8(exportPremiereXMLFilePath));
-		return;
-	}
+	obs_video_info ovi = {};
+	bool oviOk = obs_get_video_info(&ovi) && ovi.fps_num > 0 && ovi.fps_den > 0;
+	uint32_t fpsNum = oviOk ? ovi.fps_num : 30000;
+	uint32_t fpsDen = oviOk ? ovi.fps_den : 1000;
+	int frameNumber = static_cast<int>(
+		round(static_cast<double>(totalSeconds) * static_cast<double>(fpsNum) / static_cast<double>(fpsDen)));
 
 	QString fullChapterName = appendChapterSource(chapterName, chapterSource, addChapterSourceEnabled);
-
-	QTextStream out(&file);
-	out << "\t\t<marker>\n";
-	out << "\t\t\t<comment></comment>\n";
-	out << "\t\t\t<name>" << escapeXml(fullChapterName) << "</name>\n";
-	out << "\t\t\t<in>" << frameNumber << "</in>\n";
-	out << "\t\t\t<out>-1</out>\n";
-	out << "\t\t</marker>\n";
-	file.close();
+	premiereChapters.append(qMakePair(frameNumber, fullChapterName));
 }
 
 void ChapterMarkerDock::closeFCPXMLFile()
@@ -1388,18 +1347,88 @@ void ChapterMarkerDock::closePremiereXMLFile()
 		return;
 	}
 
+	obs_video_info ovi = {};
+	bool oviOk = obs_get_video_info(&ovi) && ovi.fps_num > 0 && ovi.fps_den > 0;
+	uint32_t fpsNum = oviOk ? ovi.fps_num : 30000;
+	uint32_t fpsDen = oviOk ? ovi.fps_den : 1000;
+	uint32_t width = (oviOk && ovi.output_width > 0) ? ovi.output_width : 1920;
+	uint32_t height = (oviOk && ovi.output_height > 0) ? ovi.output_height : 1080;
+
+	// xmeml expresses NTSC rates as the rounded timebase plus <ntsc>TRUE.
+	const int timebase = getFrameRate();
+	const bool isNtsc = (fpsDen == 1001);
+	const char *ntsc = isNtsc ? "TRUE" : "FALSE";
+
+	// Sequence duration: the last marker (the end chapter is written just before
+	// this is called) plus a second, so every marker sits inside the sequence.
+	int durationFrames = 0;
+	for (const auto &m : premiereChapters) {
+		if (m.first > durationFrames) {
+			durationFrames = m.first;
+		}
+	}
+	durationFrames += (timebase > 0 ? timebase : 1);
+
 	QFile file(exportPremiereXMLFilePath);
-	if (!file.open(QIODevice::Append | QIODevice::Text)) {
-		blog(LOG_ERROR, "[StreamUP Record Chapter Manager] Failed to close Premiere XML file: %s", QT_TO_UTF8(exportPremiereXMLFilePath));
+	if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+		blog(LOG_ERROR, "[StreamUP Record Chapter Manager] Failed to write Premiere XML file: %s",
+		     QT_TO_UTF8(exportPremiereXMLFilePath));
 		return;
 	}
 
+	const QString seqName = QFileInfo(exportPremiereXMLFilePath).completeBaseName();
+	auto rate = [&](QTextStream &o, const char *indent) {
+		o << indent << "<rate>\n";
+		o << indent << "\t<timebase>" << timebase << "</timebase>\n";
+		o << indent << "\t<ntsc>" << ntsc << "</ntsc>\n";
+		o << indent << "</rate>\n";
+	};
+
 	QTextStream out(&file);
+	out << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+	out << "<!DOCTYPE xmeml>\n";
+	out << "<xmeml version=\"4\">\n";
+	out << "\t<sequence id=\"sequence-1\">\n";
+	out << "\t\t<name>" << escapeXml(seqName) << "</name>\n";
+	out << "\t\t<duration>" << durationFrames << "</duration>\n";
+	rate(out, "\t\t");
+	out << "\t\t<timecode>\n";
+	rate(out, "\t\t\t");
+	out << "\t\t\t<string>" << (isNtsc ? "00;00;00;00" : "00:00:00:00") << "</string>\n";
+	out << "\t\t\t<frame>0</frame>\n";
+	out << "\t\t\t<displayformat>" << (isNtsc ? "DF" : "NDF") << "</displayformat>\n";
+	out << "\t\t</timecode>\n";
+	out << "\t\t<media>\n";
+	out << "\t\t\t<video>\n";
+	out << "\t\t\t\t<format>\n";
+	out << "\t\t\t\t\t<samplecharacteristics>\n";
+	rate(out, "\t\t\t\t\t\t");
+	out << "\t\t\t\t\t\t<width>" << width << "</width>\n";
+	out << "\t\t\t\t\t\t<height>" << height << "</height>\n";
+	out << "\t\t\t\t\t\t<pixelaspectratio>square</pixelaspectratio>\n";
+	out << "\t\t\t\t\t</samplecharacteristics>\n";
+	out << "\t\t\t\t</format>\n";
+	out << "\t\t\t\t<track>\n";
+	out << "\t\t\t\t\t<enabled>TRUE</enabled>\n";
+	out << "\t\t\t\t\t<locked>FALSE</locked>\n";
+	out << "\t\t\t\t</track>\n";
+	out << "\t\t\t</video>\n";
+	out << "\t\t</media>\n";
+	for (const auto &m : premiereChapters) {
+		out << "\t\t<marker>\n";
+		out << "\t\t\t<comment></comment>\n";
+		out << "\t\t\t<name>" << escapeXml(m.second) << "</name>\n";
+		out << "\t\t\t<in>" << m.first << "</in>\n";
+		out << "\t\t\t<out>-1</out>\n";
+		out << "\t\t</marker>\n";
+	}
 	out << "\t</sequence>\n";
 	out << "</xmeml>\n";
 	file.close();
 
-	blog(LOG_INFO, "[StreamUP Record Chapter Manager] Closed Premiere XML file: %s", QT_TO_UTF8(exportPremiereXMLFilePath));
+	blog(LOG_INFO, "[StreamUP Record Chapter Manager] Wrote Premiere XML file: %s (%d markers)",
+	     QT_TO_UTF8(exportPremiereXMLFilePath), static_cast<int>(premiereChapters.size()));
+	premiereChapters.clear();
 }
 
 void ChapterMarkerDock::writeChapterToEDLFile(const QString &chapterName, const QString &timestamp, const QString &chapterSource)

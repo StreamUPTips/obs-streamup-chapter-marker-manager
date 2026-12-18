@@ -63,6 +63,7 @@ public:
 	QString recordingMediaPath;
 	QString recordingMediaBaseName;
 	QVector<QPair<int, QString>> fcpChapters;
+	QVector<QPair<int, QString>> premiereChapters;
 	QString defaultChapterName;
 	int edlEventNumber;
 	int fcpMarkerID;
