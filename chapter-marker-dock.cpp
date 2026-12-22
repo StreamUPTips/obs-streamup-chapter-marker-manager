@@ -1349,7 +1349,6 @@ void ChapterMarkerDock::closePremiereXMLFile()
 
 	obs_video_info ovi = {};
 	bool oviOk = obs_get_video_info(&ovi) && ovi.fps_num > 0 && ovi.fps_den > 0;
-	uint32_t fpsNum = oviOk ? ovi.fps_num : 30000;
 	uint32_t fpsDen = oviOk ? ovi.fps_den : 1000;
 	uint32_t width = (oviOk && ovi.output_width > 0) ? ovi.output_width : 1920;
 	uint32_t height = (oviOk && ovi.output_height > 0) ? ovi.output_height : 1080;
